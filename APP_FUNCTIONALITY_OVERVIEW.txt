@@ -1,0 +1,363 @@
+================================================================================
+  ZENDESK NOTIFIER (WEBSOCKET) — FULL FUNCTIONALITY OVERVIEW
+================================================================================
+  Document: high-level architecture and implementation details for v2.0.0-ws
+  Main code: zendesk_notifier_ws.py | Worker: worker/src/*.ts
+================================================================================
+
+
+1. PURPOSE
+----------
+  Windows tray application that notifies agents when Zendesk tickets assigned to
+  selected users become OPEN, and when they leave OPEN (pending, hold, solved,
+  etc.). Notifications are Windows toast banners with optional actions.
+
+  Real-time path: Zendesk → HTTPS webhook → Cloudflare Worker + Durable Object
+  → WebSocket → Python client. No Zendesk polling for “what changed” after
+  startup.
+
+  Zendesk REST reads and enrichment run in the Cloudflare Worker (secrets).
+  The Python app only needs the Worker base URL (WebSocket + HTTPS). Startup
+  scan, user list, SLA snippet refresh, and ticket status updates go through
+  the Worker.
+
+
+2. HIGH-LEVEL ARCHITECTURE
+--------------------------
+
+  [Zendesk]  POST /webhook  →  [Cloudflare Worker]
+                                    │
+                                    ├─ ticket.status_changed: optional
+                                    │   WEBHOOK_DELAY_MS; enrich; OPEN →
+                                    │   ticket.open / else ticket.not_open (see §3)
+                                    ├─ ticket.agent_assignment_changed: OPEN ticket
+                                    │   reassigned → ticket.not_open (prev assignee,
+                                    │   status "reassigned") then enrich →
+                                    │   ticket.open (new assignee). Ignored if not
+                                    │   OPEN or event.previous is empty (fresh assign).
+                                    └─ Internal POST → [Durable Object: Hub]
+                                                           │
+                                                           ├─ Holds all WS clients
+                                                           ├─ Filters by subscribe.assignee_ids
+                                                           └─ ws.send(JSON) to each allowed client
+
+  [Python tray]  wss://…/ws  ←── WebSocket ←── Hub
+       │
+       ├─ On message: process_ticket_open_push / process_ticket_not_open_push
+       ├─ requests.Session → Worker HTTPS only (/scan, /users, /enrich, status)
+       └─ winsdk → Windows ToastNotification
+
+
+3. CLOUDFLARE WORKER (worker/)
+------------------------------
+  Entry: worker/src/index.ts
+
+  Constants (code):
+    WEBHOOK_DELAY_MS — if > 0, OPEN webhooks sleep first; non-open for same
+      ticket during sleep cancels that OPEN (no enrich, no ticket.open broadcast).
+    ENRICH_DELAY_MS — optional delay inside enrichTicket (normally 0).
+    VERBOSE — if false, heavy per-comment console logging is off; errors and
+      short summaries remain.
+    SKIP_AUTHOR_ID — if set, OPEN webhooks whose enriched latest comment is
+      authored by this Zendesk user id return { skipped: "author_filter" } and
+      do not broadcast (empty string disables).
+
+  Routes:
+    POST /webhook
+      - Expects Zendesk webhook JSON (validated shared shape: id, type, time,
+        event.current, detail.id).
+
+      A) zen:event-type:ticket.status_changed
+      - Ignores other event types with { ok: true, ignored: "event_type" }.
+      - Maps event.current (uppercase): OPEN → enrich → optionally skip (see
+        SKIP_AUTHOR_ID) → ticket.open; else → ticket.not_open (pending, hold,
+        solved, closed, etc.).
+      - Enriched OPEN adds: requester_email, requester_name,
+        latest_comment_body, latest_comment_channel.
+      - Forwards to Hub via broadcastToHub (internal POST /broadcast).
+
+      B) zen:event-type:ticket.agent_assignment_changed (reassignment)
+      - If detail.status is not OPEN → { ok: true, ignored: "not_open" }.
+      - If event.previous is null/empty (first assignment to an agent) →
+        { ok: true, ignored: "fresh_assignment" } — no broadcast.
+      - Otherwise (true reassignment of an OPEN ticket):
+          1) Broadcast ticket.not_open with assignee_id = event.previous,
+             status string "reassigned" — Hub delivers only to clients subscribed
+             to that assignee; Python process_ticket_not_open_push clears SLA,
+             dismisses toasts, removes ignore for that ticket.
+          2) enrichTicket() then broadcast ticket.open with assignee_id =
+             event.current (new assignee). SKIP_AUTHOR_ID is not applied on this
+             path (new assignee must be notified even if latest comment is from a
+             filtered/bot user).
+      - Log prefix in tail: [webhook:assign]
+
+    GET /ws
+      - Routed to the same Durable Object; WebSocket upgrade handled there.
+
+    GET /scan?assignee_ids=id1,id2,...
+      - Startup-style open ticket search + per-ticket enrichment (edge).
+
+    GET /users
+      - Agents/admins list for the desktop user picker.
+
+    GET /enrich?ticket_id=&requester_id=
+      - Single-ticket enrichment (used by Python on first SLA reminder when
+        SLA_FIRST_REMINDER_REFRESH is True).
+
+    PUT /tickets/{id}/status
+      - Body: { "status": "pending" | "hold" | ... } — Zendesk update via
+        Worker secrets.
+
+  Requester cache: in-memory Map in Worker isolate, long TTL (~8h), keyed by
+  requester id.
+
+  Durable Object: worker/src/hub.ts (class ZendeskNotifierHub)
+    - Single named instance (zendesknotifier) — all clients share one hub.
+    - POST /broadcast: receives hub message JSON; iterates getWebSockets();
+      shouldDeliver() filters by socket “attachment” (subscription).
+    - Client sends: { "type": "subscribe", "assignee_ids": ["id1","id2",...] }
+      → stored via WebSocket.serializeAttachment (hibernation API).
+    - Filtering rules:
+        * No attachment / empty attachment parse → deliver all (fallback).
+        * assignee_ids: [] → deliver nothing.
+        * Non-empty assignee_ids → deliver only if ticket assignee_id string
+          is in the list.
+
+  Deploy: wrangler + secrets ZENDESK_EMAIL, ZENDESK_TOKEN, ZENDESK_SUBDOMAIN.
+  Python config stores WebSocket URL (default: DEFAULT_WS_URL); Worker HTTPS
+  base is derived from the same host (see _worker_base_url).
+
+
+4. PYTHON CLIENT — WEBSOCKET LAYER
+----------------------------------
+  Class: HubWebSocketClient (zendesk_notifier_ws.py)
+
+  - Daemon thread: websocket-client WebSocketApp.run_forever on configured URL.
+  - ping_interval=25 / ping_timeout=20 for keepalive.
+  - on_open: sends subscribe JSON with current selected assignee IDs (strings).
+  - on_message: JSON parse → dispatch:
+      ticket.open      → background thread → process_ticket_open_push(data)
+      ticket.not_open  → background thread → process_ticket_not_open_push(data)
+      (legacy ticket.pending also mapped to not_open handler)
+  - Reconnect: 5 s backoff after disconnect.
+  - push_subscribe(): re-sends subscribe when user selection changes (same
+    connection if alive).
+
+  Tray status line reflects: paused, Zendesk-focus pause (see §6b), connecting,
+  connected + assignee count, or offline / missing URL.
+
+
+5. ZENDESK API USAGE
+--------------------
+  All Zendesk REST traffic from the notifier stack is performed by the Worker
+  (Basic auth via wrangler secrets). The Python app does not store Zendesk
+  credentials for API reads.
+
+  Python → Worker (requests.Session _session):
+    GET  /users              — populate ALL_USERS; still cached to users_cache.json
+    GET  /scan?assignee_ids= — startup open tickets + enrichment at edge
+    GET  /enrich?...         — optional first SLA reminder snippet refresh
+    PUT  /tickets/{id}/status — protocol-handler pending / on-hold
+
+  Worker → Zendesk (representative):
+    GET  /api/v2/users.json (agents/admins)
+    GET  /api/v2/search.json (open by assignee — startup scan)
+    GET  /api/v2/users/{id}.json (requester; custom field e_mail for email)
+    GET  /api/v2/tickets/{id}/comments.json?sort_order=desc&per_page=5
+    PUT  /api/v2/tickets/{id}.json (status updates from toast actions)
+
+  Webhook OPEN push: client uses fields already on the WebSocket message
+  (latest_comment_body, latest_comment_channel, requester_*). Local parsing only:
+  _process_comment_body, _strip_internal_id_lines — no GET ticket on webhook path.
+
+  “Disable API enrichment” exists in code as a soft-deleted / unused path;
+  production path assumes Worker enrichment.
+
+
+6. NOTIFICATIONS — TOASTS
+-------------------------
+  Library: winsdk (Windows App SDK style) ToastNotification + XML.
+
+  AppUserModelId: com.mycompany.zendesknotifier — Start Menu shortcut / Inno
+  installer set AppUserModelID so toasts attribute to the app.
+
+  Group/tag: TOAST_GROUP_PREFIX + ticket_id — ToastNotificationManager.history
+  remove_group dismisses all toasts for that ticket (including action center).
+
+  Types (internal): "new", "sla", optional "onhold" image branch in XML.
+  Titles examples:
+    New Zendesk Ticket: {subject}
+    SLA REMINDER - {N} MIN: {subject}
+    EXPIRED SLA: {subject}
+
+  Body lines: Assigned to; Email: or User:; Latest Message: snippet (optional).
+
+  Protocol actions (zendeskticket:// — registered under HKCU):
+    zendeskticket://{id}           → open agent ticket URL in browser
+    zendeskticket://ignore/{id}    → queue ignore (pending_ignore.json)
+    zendeskticket://pending/{id}   → PUT ticket pending + dismiss + SLA cleanup
+    zendeskticket://onhold/{id}    → PUT ticket hold + same cleanup
+
+  Subprocess: pythonw.exe / frozen exe for protocol so no console window.
+  Tray toggles: show/hide Ignore, Set Pending, Set On-hold (defaults: ignore
+  off, pending on, on-hold off — persisted in config.json).
+
+6b. ZENDESK FOCUS AUTO-PAUSE (experimental, tray)
+  - Config key: zendesk_focus_pause (default false). When enabled, a daemon
+    thread polls ~1.5 s: GetForegroundWindow + window title (keyboard focus,
+    not “visible on another monitor”).
+  - If title starts with "Home:" or "Ticket: " → suppress toasts (same as
+    manual pause for those paths only).
+  - If title starts with "View: " → extract the segment after "View: " up to
+    the first " - "; pause only if that trimmed string matches a display name
+    in selected_users (so only the agent’s own ticket view pauses notifications).
+  - _toasts_suppressed() = notifications_paused OR runtime zendesk_focus_paused.
+    Gates: startup scan toasts, process_ticket_open_push, sla_reminder_worker,
+    create_toast_notification. Manual “notifications paused” remains separate.
+
+
+7. SLA TRACKING
+---------------
+  Constants (code only, not read from config for interval):
+    DEFAULT_SLA_INTERVAL_SECONDS = 180  (3 minutes between SLA reminders)
+    SLA_EXPIRY_SECONDS = 900             (15 minutes → single “EXPIRED SLA”)
+    SLA_FIRST_REMINDER_REFRESH = False    (one Worker GET /enrich on first
+                                          reminder when True; default off)
+
+  In-memory: sla_tracker (SlaOpenTracker) + persisted ticket_state.json.
+
+  On ticket.open (webhook):
+    After enrichment: entry stores open_time=time.time(), last_reminder_sec=0,
+    subject, assignee_id, assigned_name, requester_id, requester_email,
+    requester_name, latest_msg_snippet.
+
+  On ticket.not_open:
+    Dismiss toasts; remove from sla_tracker; ticket_left_open_cleanup removes
+    ticket from ignored set so a future open can notify again. Same handler runs
+    for status "reassigned" when the Worker notifies the previous assignee after
+    an OPEN ticket is reassigned to another agent (see webhook B above).
+
+  sla_reminder_worker (daemon thread, wake every 30 s):
+    Uses cached tracker fields; optionally one Worker /enrich on the first
+    SLA reminder when SLA_FIRST_REMINDER_REFRESH is True.
+    Skips ignored tickets, deselected assignees, _toasts_suppressed() (manual
+    pause or Zendesk-focus pause), expired flag, SLA disabled.
+    elapsed = now - open_time
+    Next reminder when elapsed >= last_reminder_sec + sla_interval_seconds
+    (startup scan seeds last_reminder_sec from elapsed when first toast was
+    already SLA-class so the next reminder is ~3 min later, not immediate).
+    At/after SLA_EXPIRY_SECONDS: one EXPIRED SLA toast, set expired, stop
+    further interval reminders.
+
+  Startup scan:
+    For each open ticket from search: elapsed from ticket.updated_at vs now.
+    If >= 900 s → EXPIRED SLA toast + expired in tracker.
+    Elif >= 180 s → SLA REMINDER toast with minute label from elapsed;
+      last_reminder_sec = elapsed; open_time backdated so timer continues.
+    Else → New ticket toast; last_reminder_sec = 0.
+
+
+8. IGNORE LOGIC
+---------------
+  ignored_tickets: in-memory set + ignored_tickets.json (TicketTracker).
+  write_pending_ignore: protocol subprocess writes ticket id to
+  pending_ignore.json; main app merges into ignored set on tick.
+  Ignored tickets: no new open toasts; SLA worker skips them.
+  Leaving OPEN (not_open webhook or API pending/hold): cleanup clears ignore
+  for that ticket so reopening can notify again.
+
+
+9. USER SELECTION & FILTERING
+-------------------------------
+  config.json selected_user_ids → hydrate_selected_users from ALL_USERS.
+  process_ticket_open_push: if assignee_id from webhook not in selected IDs,
+  skip (no toast).
+  _purge_deselected_user_state: on save, remove SLA entries and dismiss toasts
+  for tickets whose cached assignee is no longer selected.
+
+  Hub subscribe message limits which webhook events reach the client at all
+  (assignee filter on server). Client-side filter is defense in depth.
+  Reassignment: previous assignee receives ticket.not_open (assignee_id =
+  previous); new assignee receives ticket.open — each desktop only processes
+  messages for its subscribed IDs.
+
+
+10. CONFIGURATION & ON-DISK FILES
+---------------------------------
+  %APPDATA%\Zendesk Notifier WebSocket\
+    config.json           — ws_url, selected_user_ids, tray/toast toggles,
+                            zendesk_focus_pause (pause toasts when Zendesk tab
+                            focused — see §6b)
+    notifier_ws.log       — logging (INFO default; DEBUG when VERBOSE_LOGGING)
+    ticket_state.json     — SLA tracker persistence
+    ignored_tickets.json
+    pending_ignore.json
+    users_cache.json
+
+  VERBOSE_LOGGING in code: False for production; True enables _v() and file
+  handler DEBUG (incl. urllib3 noise). Tray: “Enable logging”.
+
+  When verbose logging is ON (at process start or after toggling ON in the tray),
+  the log file is timestamped: notifier_ws_YYYYMMDD_HHMMSS.log under the same
+  folder (new file per launch with verbose on, or per toggle-on). When verbose is
+  OFF, logs append to the standard file notifier_ws.log.
+
+
+11. COMMENT / SNIPPET PROCESSING (SUMMARY)
+------------------------------------------
+  Worker chooses latest comment for broadcast (chat_transcript vs first public
+  non-empty, etc.); see Worker [latest-comment] logic when VERBOSE is True.
+  Python _process_comment_body: chat_transcript → last non-empty line; email
+  threads / email channel heuristics; then _strip_internal_id_lines (id: lines,
+  (HH:MM:SS) prefixes, sender prefix when email/name known).
+
+
+12. BUILD & INSTALLER
+---------------------
+  build_ws.bat — PyInstaller one-file windowed exe; optional Inno Setup compile.
+  zendesk_notifier_ws.iss — installs exe, protocol, shortcuts with AppUserModelID;
+  kills prior processes; deletes old install dir patterns per script.
+
+
+13. IMPLEMENTED: CENTRALIZED ENRICHMENT & MULTI-PC
+---------------------------------------------------
+  Enrichment and startup scan run once per Worker request; all subscribed
+  desktops receive the same enriched WebSocket payload — no per-PC duplicate
+  Zendesk reads for those paths.
+
+  Requester field caching (~8h) in the Worker reduces repeated user fetches.
+
+  Further hardening (optional): authenticate Worker HTTP endpoints; tune
+  handleScan concurrency vs Zendesk rate limits; retries on transient fetch
+  failures; log rotation on the client.
+
+
+14. KNOWN ISSUES & ZENDESK QUIRKS
+---------------------------------
+  Web chat / Messaging (channel chat_transcript)
+    • Observed: Zendesk’s ticket comments API sometimes returns a chat
+      transcript that is one message behind what agents see in the UI — the
+      toast “Latest Message” can show the line *before* the real latest until
+      the transcript is updated (sometimes only after someone else sends
+      another message).
+    • This is a Zendesk API / merge lag issue, not a bug in “take the last
+      line” parsing on the client.
+
+  Mitigations (see Worker index.ts and Python constants)
+    • WEBHOOK_DELAY_MS — delay OPEN webhook processing before enrich + broadcast
+      (0 = off). Non-open webhooks during the delay cancel the pending OPEN.
+    • SLA_FIRST_REMINDER_REFRESH — on first SLA reminder, Python calls GET
+      /enrich; may pick up a fresher transcript minutes later (disable with
+      SLA_FIRST_REMINDER_REFRESH = False to avoid extra API calls).
+    • SKIP_AUTHOR_ID — if the enriched “latest” comment author matches this
+      Zendesk user id, OPEN is not broadcast (empty string disables).
+
+  Operational / security
+    • Worker HTTPS endpoints are not Bearer-protected in code; rely on
+      obscurity + webhook configuration discipline unless you add auth.
+    • SLA diagnostic lines (is_first_sla, refresh before/after snippet) log at
+      INFO when investigating stale snippets.
+
+================================================================================
+  END OF OVERVIEW
+================================================================================

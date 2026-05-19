@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.venv/
+venv/
+
+# PyInstaller / local build outputs
+build/
+dist/
+final/build/
+final/dist/
+*.spec
+
+# Installers and compiled binaries (rebuild via build_ws.bat)
+*.exe
+Installers/
+
+# Node / Cloudflare Worker
+node_modules/
+.wrangler/
+.dev.vars
+.env
+.env.*
+
+# .NET toast activator build output
+toast_activator/bin/
+toast_activator/obj/
+
+# Logs and local runtime
+*.log
+notification_registration.log
+
+# OS / editor
+Thumbs.db
+Desktop.ini
+.DS_Store

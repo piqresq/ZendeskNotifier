@@ -1,0 +1,6 @@
+requests
+pillow
+pystray
+pywin32
+winsdk
+cairosvg

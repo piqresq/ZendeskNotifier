@@ -1,0 +1,3 @@
+# WebSocket push notifier (zendesk_notifier_ws.py) — install alongside base deps:
+#   pip install -r requirements.txt -r requirements_ws.txt
+websocket-client>=1.6.0

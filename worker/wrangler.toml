@@ -1,0 +1,18 @@
+name = "zendesk-notifier-hub"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "ZendeskNotifierHub"
+
+# Free-tier accounts require SQLite-backed Durable Objects (new_sqlite_classes).
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ZendeskNotifierHub"]
+
+[observability]
+[observability.logs]
+enabled = true
+invocation_logs = true
+head_sampling_rate = 1

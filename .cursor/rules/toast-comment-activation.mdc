@@ -1,0 +1,35 @@
+---
+description: Toast input activation helper, status comment flow, and ws_v4 worker compatibility
+alwaysApply: true
+---
+
+# Zendesk Toast Comment Activation
+
+- **Primary files**: `zendesk_notifier_ws.py`, `toast_activator/Program.cs`, `worker/src/index.ts`, `worker/src/types.ts`, `build_ws.bat`, `zendesk_notifier_ws.iss`
+- **Toast input architecture**: Real inline toast text input uses the native helper `ZendeskToastActivator.exe`, not Python protocol-only activation. Helper CLSID is `aeae5e3a-93c1-48e1-8ab7-845fcbef104c`.
+- **Registration**: Python self-heals `CustomActivator` on AUMID `com.mycompany.zendesknotifier` and stamps both `System.AppUserModel.ID` and `System.AppUserModel.ToastActivatorCLSID` onto the Start Menu shortcut.
+- **Toast UX**:
+  - Clicking the **toast body** opens the ticket.
+  - `View Ticket` button is removed.
+  - Toast actions are user-configurable under tray **Toggle options** and persist in `%APPDATA%/Zendesk Notifier WebSocket/config.json`.
+  - **Comment input is currently disabled**: `show_comment_input` config key is stripped on load/save, `input_xml` is always `""` in `create_toast_notification`. The COM toast activator helper and protocol forwarding remain intact for potential re-enablement.
+  - `Show Set Pending` and `Show Set On-hold` control those buttons independently.
+  - `Set Pending` and `Set On-hold` are protocol-activation buttons and must **not** use `hint-inputId`.
+  - Toast body and status buttons use **protocol** activations; COM `launch="view/..."` body activation is unreliable without an input row because Windows may deliver empty `invokedArgs`.
+- **Protocol forwarding**: Activator helper forwards to `zendeskticket://comment/{id}?comment=...`, `zendeskticket://pending/{id}?comment=...`, `zendeskticket://onhold/{id}?comment=...`, or `zendeskticket://{id}`.
+- **Python action flow**:
+  - `_set_ticket_status_via_worker()` sends `status`, and when comment text is present it also sends `comment` plus `public_comment = True`.
+  - `add_ticket_public_comment()` sends only a public comment and must **not** change status, dismiss the toast, or clear SLA/open tracking.
+- **Worker contract**: `PUT /tickets/{id}/status` accepts:
+  - required `status`
+  - optional `comment`
+  - optional `public_comment`
+- **Worker comment-only contract**: `POST /tickets/{id}/comment` accepts:
+  - required `comment`
+  - optional `public_comment`
+- **Backward compatibility rule**: Older clients like `ws_v4` send only `{ "status": ... }` and must continue working unchanged. Worker must not require `comment` or `public_comment`.
+- **Comment visibility rule**:
+  - If `comment` is omitted, behavior is unchanged.
+  - If `comment` is present, Zendesk comment visibility must follow `public_comment === true`.
+  - Do not assume all older comment-capable clients want public comments by default.
+- **Build/install**: `build_ws.bat` must publish the helper and copy `dist/ZendeskToastActivator.exe`; installer must ship and register both executables.

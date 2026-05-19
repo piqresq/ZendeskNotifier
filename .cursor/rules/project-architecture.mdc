@@ -1,0 +1,154 @@
+---
+description: Zendesk Notifier WS — project architecture and key patterns
+alwaysApply: true
+---
+
+# Zendesk Notifier WS — Project Architecture
+
+## Overview
+
+Real-time Windows desktop notification system for Zendesk tickets. A **Cloudflare Worker** receives Zendesk status-change webhooks, **enriches** each event with Zendesk REST data at the edge (credentials in Worker secrets), and fans results out over WebSocket to a **Python tray app** that shows Windows toast notifications with SLA tracking. The desktop app does **not** hold Zendesk API credentials for reads; it calls the Worker for user list, startup scan, optional SLA refresh, and status updates.
+
+## Components
+
+| Component | Path | Language | Purpose |
+|-----------|------|----------|---------|
+| Tray app / client | `zendesk_notifier_ws.py` | Python 3.12+ | System-tray app: WebSocket listener, toast notifications, SLA scheduler, protocol handler |
+| Cloudflare Worker | `worker/src/index.ts` | TypeScript | Webhook receiver, enrichment, requester cache, HTTP API proxy, routes to Hub |
+| Durable Object Hub | `worker/src/hub.ts` | TypeScript | Manages persistent WS connections, broadcasts messages |
+| Shared types | `worker/src/types.ts` | TypeScript | Message type definitions shared between worker entry and hub |
+| Build script | `build_ws.bat` | Batch | PyInstaller build + Inno Setup `.iss` generation |
+| Installer script | `zendesk_notifier_ws.iss` | Inno Setup | Per-user installer with protocol handler + AUMID registration |
+
+## Key Architectural Patterns
+
+### Toast Notifications (Windows)
+- Uses `winsdk` (WinRT) — `ToastNotificationManager.create_toast_notifier(APP_ID)`
+- **Critical**: Toasts require a Start Menu `.lnk` shortcut with `System.AppUserModel.ID` property stamped via COM `IPropertyStore`. Registry-only AUMID registration is NOT sufficient for frozen exes. See `_ensure_start_menu_shortcut()`.
+- APP_ID: `com.mycompany.zendesknotifier`
+- Each ticket gets a unique toast group (`zd-ws-ticket-{id}`) for targeted dismissal via `ToastNotificationHistory.remove_group`
+
+### Protocol Handler
+- Custom `zendeskticket://` protocol registered in HKCU
+- Routes: `zendeskticket://{ticket_id}` (open in browser), `zendeskticket://ignore/{id}`, `zendeskticket://comment/{id}`, `zendeskticket://pending/{id}`, `zendeskticket://onhold/{id}`
+- Status changes go through the Worker (`PUT /tickets/{id}/status`), not direct Zendesk from the app
+- Comment-only `Set Open` goes through the Worker (`POST /tickets/{id}/comment`) and must not change status or clear SLA state
+- Short-lived protocol handler processes must **not** rewrite `ticket_state.json`; they queue local cleanup via `pending_sla_clear.json`, and the long-running tray app remains the authoritative SLA-state writer
+- Must use `pythonw.exe` (or frozen exe) to avoid console flash
+
+### State Management
+- Config: `%APPDATA%/Zendesk Notifier WebSocket/config.json` — **ws_url** and UI toggles including `show_pending_button`, `show_onhold_button`; no Zendesk REST secrets for enrichment. Legacy keys `notifications_paused` and `show_comment_input` are stripped on load/save.
+- Ignored tickets: `ignored_tickets.json` (load-before-save pattern to prevent overwrites from short-lived protocol handler processes). `_purge_deselected_user_state()` clears ignore flags for purged tickets (or all flags when no users are selected) so a stale ignore from a previous assignee cannot block a reassigned ticket.
+- SLA tracker: in-memory dict `sla_tracker`, persisted to `ticket_state.json`
+- Pending local actions: `pending_ignore.json` and `pending_sla_clear.json` are handoff files consumed by the tray process on startup / push / SLA paths
+- User cache: `ALL_USERS` dict loaded via Worker `/users`, used for assignee name resolution
+
+### SLA Tracking
+- `DEFAULT_SLA_INTERVAL_SECONDS = 180` — default / reset value; hidden dev mode can override via config + tray dialog
+- `SLA_EXPIRY_SECONDS = 900` — after this, reminders continue at the same interval with title EXPIRED SLA
+- `SLA_FIRST_REMINDER_REFRESH = False` — when enabled, the **first** SLA reminder per open cycle calls Worker `GET /enrich` once to refresh latest-comment snippet (mitigates stale chat transcripts)
+- SLA reminder worker keeps one scheduled next-fire time per tracked ticket; reminders still use cached `sla_tracker` data only (no Zendesk from Python except optional `/enrich` above)
+- SLA reminder worker loop is guarded by `try/except` so a single ticket failure cannot crash all SLA reminders
+- **Startup gate**: `_handle_due_sla_ticket` defers toast fires until the first reconcile scan succeeds (`_first_reconcile_scan_completed` event). Without this, a stale `ticket_state.json` from the previous session (e.g. if a `ticket.not_open` was missed while the WS was hung / offline) would fire a spurious SLA toast at startup before the authoritative scan can clear it. The gate re-checks every `SLA_GATE_RECHECK_SECONDS` (5 s) and falls back to local state after `SLA_GATE_MAX_DEFER_SECONDS` (300 s) so reminders still fire if reconcile is permanently broken.
+- **"Waiting since" age signal**: Both push (`process_ticket_open_push`) and scan (`_scan_open_tickets_for_assignees`) paths use `_resolve_open_toast_state(elapsed_sec, subject)` so the toast type / title reflect the actual ticket age. Elapsed seconds come from `_elapsed_seconds_since_iso(latest_comment_created_at, updated_at)` — the **larger** of the two ages wins so a long-overdue ticket doesn't masquerade as fresh just because a no-op change (typically a reassignment) bumped `updated_at`. The Worker stamps every `ticket.open` broadcast and every `/scan` ticket with the selected public comment's `created_at`. Without this signal a reassignment of an already-overdue OPEN ticket would surface as a misleading `New Zendesk Ticket: ...` toast on the new assignee even though Zendesk shows it as 21 minutes overdue.
+- Reconcile scans (`Startup scan`, `Reconnect scan`, `Resume scan`) are authoritative refreshes of OPEN tickets for selected assignees:
+  - returned tickets refresh local SLA state
+  - reconnect / resume scans toast only tickets that were **not** already in the local bucket
+  - tickets in the local bucket but missing from a successful reconcile scan are removed / dismissed
+  - scans are single-flight, duplicate triggers are coalesced, and a successful scan suppresses further reconcile triggers for 15 seconds
+- Reconcile scans retry on failure with 8 total attempts (initial run + waits of `5, 10, 15, 20, 30, 60, 120` seconds); final failure shows a system error toast recommending app restart
+- Dev mode is config-only: set `dev_mode_enabled: true` in `config.json` manually (no UI unlock mechanic). A one-time migration in `load_config` resets any `dev_mode_enabled: true` that was set by the old 7-click mechanism; the reset is skipped once `dev_mode_reset_version` matches `DEV_MODE_RESET_VERSION` so subsequent manual edits persist.
+- Dev mode reveals in the tray: `Disable focus toast destruction / pause`, `First toast only — non-default users` (suppresses SLA reminders for tickets assigned to `DEV_DEFAULT_USER_ID != assignee_id`), `SLA period`, `Disable dev mode`
+- **Enable logging** is available to all users in the main tray menu (no longer dev-only); config key `dev_logging_enabled`
+- Ignored tickets suppress SLA until ticket leaves OPEN and returns to OPEN
+
+### Webhook Flow (Worker)
+1. Zendesk → `POST /webhook` → validate `ticket.status_changed`
+2. **If status is OPEN**: optional `WEBHOOK_DELAY_MS` sleep (default `0`). While delayed, a **non-open** webhook for the same ticket sets a cancel flag; after sleep, cancelled OPEN paths skip enrichment and broadcast (returns JSON `{ cancelled: true }`).
+3. `enrichTicket()` — user + comments (requester field `e_mail`, chat_transcript / public comment rules); in-memory requester cache (~8h TTL). Both user and comment fetches use `zendeskGetWithRetry()` (2 retries, 1.5s / 3s backoff) to survive transient Zendesk API errors; after all retries the broadcast proceeds with whatever partial data is available. The selected comment's `created_at` is captured as `latest_comment_created_at` so the client can compute "waiting since" age (see SLA Tracking → "Waiting since" age signal).
+4. Build `ticket.open` or `ticket.not_open` JSON → Hub `POST /broadcast` → WebSocket clients. Real non-open cleanup broadcasts set `broadcast_to_all` so clients can clear stale SLA even when Zendesk omits / changes `assignee_id`; OPEN-ticket reassignment cleanup for the previous assignee is targeted (no `broadcast_to_all`), but non-OPEN reassignment cleanup uses `broadcast_to_all` for robustness
+5. Client `process_ticket_open_push` / `process_ticket_not_open_push` — uses pushed `latest_comment_body` + channel; `_process_comment_body` locally (no ticket fetch on webhook path)
+
+### Ticket Reassignment (Worker → Client)
+- `handleAssignmentChanged` fires on `zen:event-type:ticket.agent_assignment_changed` for tickets with a previous assignee.
+- **OPEN ticket reassignment (full flow)**:
+  - **Step 1**: Broadcasts `ticket.not_open` (status `"reassigned"`) targeted at `prevAssignee` — Hub delivers only to clients subscribed to that agent.
+  - **Step 2**: Calls `enrichTicket()` (Zendesk API round-trips create a multi-second gap).
+  - **Step 3**: Broadcasts `ticket.open` targeted at `newAssignee`.
+- **Non-OPEN ticket reassignment (cleanup only)**: When ticket status is pending/hold/solved, the handler broadcasts `ticket.not_open` (status `"reassigned"`, `broadcast_to_all: true`) so the previous assignee's client drops SLA/toasts. No `ticket.open` is sent since the ticket isn't open.
+- **Client guards**: (a) per-ticket lock serialises the two messages; (b) `process_ticket_not_open_push` has a stale-cleanup guard for `status == "reassigned"` that compares `assignee_id` fields; (c) `_purge_deselected_user_state` clears ignore flags for purged tickets so a stale ignore from a previous assignee cannot block the new assignee's toast.
+- **Dual webhook**: Zendesk may also fire `ticket.status_changed` for the same event; the `pendingOpen` cancellation map is NOT consulted by the assignment handler (only relevant when `WEBHOOK_DELAY_MS > 0`).
+
+### Worker HTTP API (summary)
+- `POST /webhook` — Zendesk webhooks
+- `GET /ws` — WebSocket upgrade (Hub)
+- `GET /scan?assignee_ids=...` — authoritative open-ticket reconcile + enrichment; **fail closed** (non-2xx) on any partial Zendesk search failure so the client never reconciles against partial results
+- `GET /users` — agents/admins for picker
+- `GET /enrich?ticket_id=&requester_id=` — single-ticket enrichment (SLA first reminder)
+- `POST /tickets/{id}/comment` — comment-only public/internal reply (from toast `Set Open`)
+- `PUT /tickets/{id}/status` — pending / hold etc. (from protocol handler via app)
+
+### Worker logging switch
+- `VERBOSE` in `worker/src/index.ts` — gates noisy per-comment `console.log` output; errors and one-line `[enrich] done` summaries remain (often `true` while debugging, `false` in production)
+
+### Python logging (verbose)
+- Always per-session timestamped file: `notifier_ws_YYYYMMDD_HHMMSS.log` at INFO; toggling verbose mode (DEBUG) reuses the same session file instead of creating a second one.
+
+### OPEN webhook author filter (Worker)
+- `SKIP_AUTHOR_ID` in `worker/src/index.ts` — if enrichment’s selected latest comment is authored by this Zendesk user id, the Worker returns `{ skipped: "author_filter" }` and does **not** broadcast `ticket.open`. Set to `""` to disable.
+
+### Startup Scan
+- `run_startup_open_ticket_scan_once()` queues the same reconcile worker used by reconnect / resume recovery; startup toasts current OPEN tickets, while reconnect / resume scans use smart-toast mode
+- Windows 10/11 resume monitoring uses `PowerRegisterSuspendResumeNotification()` (`PowrProf.dll`) and reacts to `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`
+
+### Thread Safety (Python)
+- **Per-ticket lock**: `_get_ticket_lock(ticket_id)` returns a `threading.Lock` that serialises `process_ticket_open_push` and `process_ticket_not_open_push` for the same ticket, preventing the race where a fast not_open completes before open writes SLA state. `_release_ticket_lock()` evicts the lock when uncontended to prevent unbounded memory growth.
+- **Reassignment race guard**: `process_ticket_not_open_push` checks `status == "reassigned"` and compares the cleanup message's `assignee_id` against the SLA entry's `assignee_id`. If they differ, the open for the new assignee already won the lock race and the cleanup is stale — it is skipped to avoid destroying the new assignee's toast and SLA state.
+- **Thread-local HTTP sessions**: `_get_session()` returns a per-thread `requests.Session` via `threading.local()`. The old shared `_session` was not thread-safe under concurrent scan + SLA refresh.
+- **`sla_lock`** (global `threading.Lock`): protects all reads/writes to `sla_tracker.tickets`. Always acquired **inside** the per-ticket lock (consistent ordering, no deadlock).
+- **`load_config` atomicity**: `load_config()` builds the new config in a local variable and assigns to the global `config` in a single atomic swap at the end. This prevents a race where a concurrent thread (e.g. `_send_subscribe` on the WS thread) reads partially-initialised default config during a reload triggered by the reconcile scan thread.
+- **Subscribe resend on reconcile**: `_run_reconcile_open_ticket_scan` calls `_push_subscribe_callback()` after `load_config()` to re-send the Hub subscription with the freshly-loaded assignee IDs, correcting any stale subscribe from the initial `on_open` callback.
+- **Scan path note**: `_scan_open_tickets_for_assignees` modifies `sla_tracker.tickets` under `sla_lock` but does NOT acquire per-ticket locks. A concurrent push for the same ticket can race; impact is limited to a duplicate toast (Windows replaces same tag+group) and SLA entry overwrite (scan's `updated_at`-based timing is more accurate anyway).
+
+### Hub Resilience (Durable Object)
+- On `ws.send()` failure: logs the error, actively closes the stale socket (`ws.close(1011)`), counts as `failed` in the broadcast response.
+- `webSocketError()` handler: logs and closes errored sockets proactively.
+- `webSocketClose()` handler: logs close code / reason for observability.
+- Broadcast response includes `sent`, `failed`, and `connected` counts.
+- **Half-open sockets**: The Hub cannot detect zombie TCP connections faster than the client's ping mechanism (`ping_interval=25, ping_timeout=20`). The client is the authority on connection health; the reconcile scan on reconnect fills any gap (~50s worst case).
+
+### Client Tray Lifecycle (Python)
+- **Exit must always kill the process**: `_exit` is idempotent (`_exit_lock` + `_exit_started`) and runs every cleanup step through `_safe_shutdown_step`, which logs each step's elapsed time and warns when a step exceeds `EXIT_STEP_SLOW_SECONDS`. After all steps, `_exit` calls `os._exit(0)` directly — `sys.exit` only raises `SystemExit` on the calling thread (the pystray menu worker thread), so without `os._exit` a stuck `tray.stop` would leave the message-loop thread alive and the tray icon visible.
+- **Force-exit watchdog**: A background thread spawned at the start of `_exit` calls `os._exit(1)` after `EXIT_WATCHDOG_SECONDS` (default 6 s). This guarantees process termination even if `WebSocketApp.close()` is wedged in `socket.send()` on a half-broken connection, antivirus is blocking `config.json` writes, or pystray fails to leave its message loop.
+- **Hub force-shutdown**: `HubWebSocketClient.stop` calls `socket.shutdown(SHUT_RDWR)` on the raw socket BEFORE `WebSocketApp.close()`. websocket-client's close handshake performs a synchronous `send()` then `recv()` with a 3 s timeout — but `send()` itself can block far longer on a TCP buffer with no ACK. Forcing a low-level shutdown unblocks both calls instantly so `stop()` always returns within milliseconds.
+
+### WebSocket Loop Watchdog (Python)
+- **Symptom this guards against**: Logs sometimes show `WS: disconnected from hub` followed by `WS: connection lost — scheduling reconcile scan after reconnect` and then nothing — no `Reconnecting in 5s…`, no `WS: connecting to …`, no further pings or notifications. The `_loop` thread is stuck inside `WebSocketApp.run_forever()` after `on_close` fired, so reconnect never starts and ticket pushes silently stop arriving even though the tray icon looks healthy.
+- **Detection**: `on_close` records `_closed_fired_at`. A per-connection `_connection_watchdog` thread polls every second; if `on_close` fired more than `WS_LOOP_AFTER_CLOSE_TIMEOUT_SECONDS` (default 10 s) ago and `run_forever()` still hasn't returned, it force-shuts down the raw socket via `_force_close_raw_socket`. This unblocks the library and the loop reconnects normally.
+- **Diagnostics**: After every successful `run_forever()` return, the loop logs the elapsed time. If the gap between `on_close` and `run_forever()` returning exceeds 1 s, it logs a `slow teardown` warning. `_last_activity_at` is bumped on connect / message / subscribe to leave a trail for future stall diagnosis.
+
+### Deprecated / Removed Features
+- **`notifications_paused` (manual pause)**: Fully removed. The global variable, `_toggle_pause()` method, `_toasts_suppressed()` function, and all early-return guards are deleted. The config key is stripped on load/save. Pause was dangerous because it silently dropped new tickets from SLA tracking with no recovery until a reconcile scan.
+- **`show_comment_input` (inline toast text input)**: Config key is stripped on load/save. `input_xml` in `create_toast_notification` is always `""`. The toast activator helper and protocol handler remain for Set Pending / Set On-hold buttons.
+- **Focused-ticket suppression**: A lightweight `focus_toast_cleanup_worker` polls the active tab title every `FOCUS_WATCH_POLL_SECONDS` and dismisses matching ticket toast groups immediately when the user switches to that ticket tab. Matching is still by subject-prefix snippet (`FOCUS_MATCH_LEN`), consistent with the existing suppression logic.
+
+## Known issues & Zendesk quirks
+
+### Web chat / web-widget (`chat_transcript`) — stale “latest” message
+- **Symptom**: Toasts sometimes show the **previous** customer/agent line instead of the true latest line in the UI.
+- **Cause**: Zendesk’s Comments API can return a **stale** merged chat transcript for a short window (observed: transcript may not update until another party sends a message). This is **not** fixed by taking the “last line” of the transcript in Python — the API body itself is behind.
+- **Mitigations in code** (all optional / tunable):
+  - `WEBHOOK_DELAY_MS` — wait before enrich + broadcast on OPEN (currently often `0`; increase if needed).
+  - `SLA_FIRST_REMINDER_REFRESH` — first SLA reminder calls `GET /enrich` to pick up a fresher transcript ~3 minutes later (code constant; set `False` to save API calls).
+  - `SKIP_AUTHOR_ID` — suppress OPEN push when the “latest” comment row is from a known automation/bot user if that correlates with bad timing in your account.
+- **Diagnostics**: Worker `VERBOSE` + `wrangler tail`; Python tray “Enable logging” + SLA refresh `logger.info` lines; compare CF `[latest-comment]` body to Zendesk UI.
+
+### Other
+- Worker HTTP routes are unauthenticated — treat URL + webhook secret discipline as a deployment concern.
+- `pendingOpen` cancellation only applies when `WEBHOOK_DELAY_MS > 0`.
+
+## Build & Deploy
+
+- **Python client**: `build_ws.bat` → PyInstaller onefile + Inno Setup
+- **Worker**: `npx wrangler deploy` from `worker/` directory; secrets: `ZENDESK_EMAIL`, `ZENDESK_TOKEN`, `ZENDESK_SUBDOMAIN`
+- Hidden imports for PyInstaller: `pystray._win32`, `PIL._tkinter_finder`, `websocket`, `winsdk`

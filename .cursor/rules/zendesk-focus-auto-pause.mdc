@@ -1,0 +1,18 @@
+---
+description: Zendesk Focus per-ticket suppression (inline foreground window check + subject matching)
+alwaysApply: true
+---
+
+# Zendesk Focus Per-Ticket Suppression (Python tray)
+
+- **File**: `zendesk_notifier_ws.py`
+- **Enabled by default**. Hidden dev mode exposes a tray toggle: **Disable focus toast destruction / pause** (global `disable_focus_toast_pause`, config key `dev_disable_focus_toast_pause`). Disabling dev mode resets it to enabled. `_focus_toast_pause_enabled()` returns `not disable_focus_toast_pause`.
+- **Constant**: `FOCUS_MATCH_LEN = 37`
+- **`_focused_ticket_subject()`**: Called inline at notification time. Uses `GetForegroundWindow` + `GetWindowTextW` to read the keyboard-focused window title. The ctypes calls are wrapped in `try/except` returning `None` on failure so a Win32 error cannot crash the calling thread. If it starts with `"Ticket: "`, strips the tab suffix by finding the first ` — ` (em dash U+2014), ` – ` (en dash U+2013), or ` - ` (hyphen) delimiter, then strips trailing `...` or `…` (Chrome truncation), and returns `[:FOCUS_MATCH_LEN]`. Returns `None` for all other window titles.
+- **`_is_focus_suppressed(subject)`**: Calls `_focused_ticket_subject()` and compares `subject[:len(snippet)]` against the snippet. Only the toast for the matching ticket is suppressed; all other tickets still notify.
+- **Focus watcher thread**: `focus_toast_cleanup_worker(stop)` polls the focused tab every `FOCUS_WATCH_POLL_SECONDS` and, when the snippet changes, resolves it back to tracked tickets by subject-prefix match and dismisses those ticket toast groups immediately.
+- **`_dismiss_toasts_if_focus_suppressed(ticket_id, subject, source)`**: Wrapper used at suppression sites. If the focused tab matches the ticket subject snippet, it dismisses the ticket's toast group before returning `True`, clearing both visible `new` and `sla` toasts for that ticket.
+- **Check sites**: `process_ticket_open_push` (after SLA tracking, before toast), `sla_reminder_worker` (per-ticket before toast), `run_startup_open_ticket_scan_once` (per-ticket before toast), plus the always-on focus watcher. SLA tracking data always updates regardless of focus state, but visible toasts for the focused ticket are cleared at these checkpoints and when the user switches to that tab later.
+- **No blanket pause**: The deprecated `notifications_paused` / `_toasts_suppressed()` mechanism has been fully removed. Focus suppression is the only remaining suppression path and it is always per-ticket.
+
+For Worker reassignment cleanup (`ticket.not_open` for previous assignee, then `ticket.open`), see the main project architecture rule.

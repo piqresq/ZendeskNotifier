@@ -1,0 +1,32 @@
+---
+description: Windows toast notification AUMID registration pattern — critical for frozen/packaged exes
+globs: zendesk_notifier_ws.py
+alwaysApply: false
+---
+
+# Windows Toast AUMID Registration
+
+## The Problem
+
+`ToastNotificationManager.create_toast_notifier(APP_ID)` silently fails (no error, no toast) unless Windows can find a **Start Menu shortcut** (.lnk) whose `System.AppUserModel.ID` property matches the APP_ID.
+
+Writing `HKCU\Software\Classes\AppUserModelId\{APP_ID}` in the registry is necessary for icon/display-name but **not sufficient** to enable toast delivery.
+
+## The Fix — Installer-owned Shortcut + Runtime Fallback
+
+1. The Inno installer is the canonical owner of the Start Menu shortcut.
+2. Installer must run elevated (`PrivilegesRequired=admin`) and create the shortcut with `AppUserModelID: "com.mycompany.zendesknotifier"`.
+3. Installer must clear stale shortcuts in both user and common Start Menu locations before creating the new shortcut.
+4. Runtime `_ensure_start_menu_shortcut()` should **not** mutate existing shortcuts. It validates whether any user/common Start Menu shortcut already has the correct AUMID, logs a reinstall-required warning if an existing shortcut is broken, and only creates a per-user fallback when no shortcut exists at all.
+5. Uses `subprocess.run` (not `Popen`) so any fallback shortcut is ready before first toast.
+
+The `IPropertyStore` COM approach is the only reliable way — `WScript.Shell` COM doesn't expose the AUMID property.
+
+## Key GUID Constants
+
+- ShellLink CLSID: `00021401-0000-0000-C000-000000000046`
+- AUMID PropertyKey fmtid: `9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3`, pid 5
+
+## Inno Setup
+
+When building installers, `[Icons]` entries must include `AppUserModelID: "com.mycompany.zendesknotifier"` for the same reason. The installer currently uses an elevated Program Files install, clears old per-user and common shortcuts during `[InstallDelete]`, and launches the app post-install with `runasoriginaluser` so the tray app runs as the user rather than as admin.
