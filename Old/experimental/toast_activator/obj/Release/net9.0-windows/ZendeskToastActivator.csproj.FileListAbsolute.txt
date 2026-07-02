@@ -1,0 +1,5 @@
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\obj\Release\net9.0-windows\ZendeskToastActivator.csproj.AssemblyReference.cache
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\obj\Release\net9.0-windows\ZendeskToastActivator.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\obj\Release\net9.0-windows\ZendeskToastActivator.AssemblyInfoInputs.cache
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\obj\Release\net9.0-windows\ZendeskToastActivator.AssemblyInfo.cs
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\obj\Release\net9.0-windows\ZendeskToastActivator.csproj.CoreCompileInputs.cache

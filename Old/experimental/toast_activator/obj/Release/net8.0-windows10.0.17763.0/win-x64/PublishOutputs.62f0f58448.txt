@@ -1,0 +1,7 @@
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\publish\ZendeskToastActivator.pdb
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\publish\D3DCompiler_47_cor3.dll
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\publish\PenImc_cor3.dll
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\publish\PresentationNative_cor3.dll
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\publish\vcruntime140_cor3.dll
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\publish\wpfgfx_cor3.dll
+C:\Users\User\Nextcloud\Documents\Scripts\ZendeskApp\ZendeskNotifier\toast_activator\publish\ZendeskToastActivator.exe
